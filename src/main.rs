@@ -96,6 +96,21 @@ async fn main() -> ExitCode {
             None if cli.files.is_empty() => tui::Start::Menu,
             None => tui::Start::Send(cli.files),
         };
+        if let tui::Start::Send(files) = &start
+            && let Some(f) = files.iter().find(|f| !f.exists())
+        {
+            eprintln!("picha: {} {}", f.display(), lang.t("no existe", "doesn't exist"));
+            return ExitCode::FAILURE;
+        }
+        // el menú necesita una terminal de verdad (ratatui abre /dev/tty); sin
+        // ella (un `!` de Claude, un script) un aviso, no un panic
+        if std::fs::File::open("/dev/tty").is_err() {
+            eprintln!("picha: {}", lang.t(
+                "aquí no hay terminal para el menú; córrelo en una terminal (escoges a dónde ahí)",
+                "no terminal here for the menu; run it in a terminal (you pick where to there)",
+            ));
+            return ExitCode::FAILURE;
+        }
         return match tui::run(tui::Lang(lang.0), start).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
