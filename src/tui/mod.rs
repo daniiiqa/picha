@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
+use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::Modifier;
@@ -507,6 +507,12 @@ impl App {
         }
     }
 
+    fn paste(&mut self, text: &str) {
+        if self.page == Page::Text {
+            self.text_input.push_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
+        }
+    }
+
     fn key(&mut self, code: KeyCode) {
         if self.page == Page::Text {
             match code {
@@ -802,16 +808,16 @@ pub async fn run(lang: Lang, start: Start) -> io::Result<()> {
     let mut app = App::new(lang, start);
     tokio::task::block_in_place(|| {
         let mut terminal = ratatui::init();
-        let _ = execute!(io::stdout(), EnableMouseCapture);
+        let _ = execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste);
         let result = (|| -> io::Result<()> {
             while !app.quit {
                 if std::mem::take(&mut app.want_taco) {
                     // hand the terminal to taco, then take it back
-                    let _ = execute!(io::stdout(), DisableMouseCapture);
+                    let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
                     ratatui::restore();
                     let files = choose_with_taco();
                     terminal = ratatui::init();
-                    let _ = execute!(io::stdout(), EnableMouseCapture);
+                    let _ = execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste);
                     terminal.clear()?;
                     if !files.is_empty() {
                         app.send(files);
@@ -824,6 +830,10 @@ pub async fn run(lang: Lang, start: Start) -> io::Result<()> {
                 if event::poll(Duration::from_millis(100))? {
                     match event::read()? {
                         Event::Key(k) if k.kind == KeyEventKind::Press => app.key(k.code),
+                        // pegado de un jalón (bracketed paste): si no, la terminal lo
+                        // teclea letra por letra, los saltos de línea llegan como
+                        // Enter/escapes y el texto se va mutilado
+                        Event::Paste(t) => app.paste(&t),
                         Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => app.click(m.column, m.row),
                         _ => {}
                     }
@@ -832,7 +842,7 @@ pub async fn run(lang: Lang, start: Start) -> io::Result<()> {
             }
             Ok(())
         })();
-        let _ = execute!(io::stdout(), DisableMouseCapture);
+        let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
         ratatui::restore();
         result
     })
