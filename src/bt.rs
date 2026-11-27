@@ -10,7 +10,7 @@ use zbus::{fdo, interface, Connection, Proxy};
 
 use crate::crypto::random_bytes;
 use crate::error::{protocol, Result};
-use crate::receive::{safe_name, unique_path, Event, Offer, OfferedFile, Via};
+use crate::receive::{safe_name, unique_path, Event, Offer, OfferedFile, TextKind, Via};
 use crate::wire::{DeviceKind, Endpoint};
 
 const OBEX: &str = "org.bluez.obex";
@@ -73,7 +73,7 @@ impl Agent {
 
         // obexd writes into its own folder; a unique name there, moved into place when done.
         let staging = format!("picha-{}-{name}", u32::from_le_bytes(random_bytes::<4>()));
-        tokio::spawn(finish(self.session.clone(), transfer, name, size, self.dir.clone(), self.events.clone()));
+        tokio::spawn(finish(self.session.clone(), transfer, staging.clone(), name, size, self.dir.clone(), self.events.clone()));
         Ok(staging)
     }
 
@@ -83,13 +83,18 @@ impl Agent {
 }
 
 /// Waits for the transfer to end, then moves the file into the download folder.
-async fn finish(session: Connection, transfer: OwnedObjectPath, name: String, size: u64, dir: PathBuf, events: mpsc::Sender<Event>) {
+async fn finish(session: Connection, transfer: OwnedObjectPath, staging: String, name: String, size: u64, dir: PathBuf, events: mpsc::Sender<Event>) {
     let path = transfer.as_str();
-    let mut stored: Option<String> = None;
+    // A small file (a shared text) can be done and its transfer object gone before the
+    // first look, so where obexd put it is also known without asking.
+    let mut stored: Option<String> = Some(obexd_root().join(&staging).to_string_lossy().into_owned());
+    let mut asked = false;
     loop {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        if stored.is_none() {
-            stored = property(&session, OBEX, path, "org.bluez.obex.Transfer1", "Filename").await.ok();
+        if !asked
+            && let Ok(f) = property::<String>(&session, OBEX, path, "org.bluez.obex.Transfer1", "Filename").await
+        {
+            stored = Some(f);
+            asked = true;
         }
         let status: zbus::Result<String> = property(&session, OBEX, path, "org.bluez.obex.Transfer1", "Status").await;
         let transferred: u64 = property(&session, OBEX, path, "org.bluez.obex.Transfer1", "Transferred").await.unwrap_or(0);
@@ -105,7 +110,7 @@ async fn finish(session: Connection, transfer: OwnedObjectPath, name: String, si
                 let _ = events.send(Event::Ended).await;
                 return;
             }
-            Ok(_) => {}
+            Ok(_) => tokio::time::sleep(Duration::from_millis(300)).await,
             // obexd drops the transfer object right after it ends: judge by the file.
             Err(_) => {
                 let len = match &stored {
@@ -127,6 +132,15 @@ async fn finish(session: Connection, transfer: OwnedObjectPath, name: String, si
         let _ = events.send(Event::Ended).await;
         return;
     };
+    // Samsung sends a shared text over Bluetooth as this little HTML page: deliver it as text.
+    if name == "bluetooth_content_share.html" {
+        let html = tokio::fs::read_to_string(&from).await.unwrap_or_default();
+        let _ = tokio::fs::remove_file(&from).await;
+        let text = html_text(&html);
+        let kind = if !text.contains(char::is_whitespace) && (text.starts_with("http://") || text.starts_with("https://")) { TextKind::Url } else { TextKind::Text };
+        let _ = events.send(if text.is_empty() { Event::Ended } else { Event::Text(kind, text) }).await;
+        return;
+    }
     let to = unique_path(&dir, &name);
     // rename fails across filesystems; copy then remove covers that.
     let moved = match tokio::fs::rename(&from, &to).await {
@@ -134,6 +148,35 @@ async fn finish(session: Connection, transfer: OwnedObjectPath, name: String, si
         Err(_) => tokio::fs::copy(&from, &to).await.and(tokio::fs::remove_file(&from).await),
     };
     let _ = events.send(if moved.is_ok() { Event::Files(vec![to]) } else { Event::Ended }).await;
+}
+
+/// Where obexd stores what it receives (its default root).
+fn obexd_root() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_default()
+        .join("obexd")
+}
+
+/// The plain text of the HTML page a phone wraps a shared text in.
+fn html_text(html: &str) -> String {
+    let body = html.split_once("<body>").map_or(html, |(_, b)| b);
+    let body = body.rsplit_once("</body>").map_or(body, |(b, _)| b);
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        let Some(j) = rest[i..].find('>') else { rest = ""; break };
+        let tag = rest[i + 1..i + j].trim().to_ascii_lowercase();
+        if tag.starts_with("br") || tag == "/p" || tag == "/div" {
+            out.push('\n');
+        }
+        rest = &rest[i + j + 1..];
+    }
+    out.push_str(rest);
+    out.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ").replace("&amp;", "&").trim().to_string()
 }
 
 /// Keeps picha registered with obexd while alive.
@@ -290,4 +333,15 @@ pub async fn send(address: &str, files: &[PathBuf], progress: mpsc::Sender<SendP
     .await;
     let _ = client.call::<_, _, ()>("RemoveSession", &(obex_session,)).await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::html_text;
+
+    #[test]
+    fn samsung_shared_text() {
+        let html = r#"<html><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8"/></head><body>git clone <a href="https://x/y">https://x/y</a> ~/y<br>cd ~/y &amp;&amp; cargo build</body></html>"#;
+        assert_eq!(html_text(html), "git clone https://x/y ~/y\ncd ~/y && cargo build");
+    }
 }
